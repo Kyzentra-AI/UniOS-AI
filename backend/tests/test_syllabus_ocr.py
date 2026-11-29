@@ -374,3 +374,37 @@ def test_list_syllabi_and_status_include_error_message(mock_auth):
     assert status_res.status_code == 200
     assert status_res.json()["error_message"] == docs[0]["error_message"]
 
+
+def test_cors_preflight_allows_unios_kyzentra():
+    """Verifies that CORS preflight from https://unios.ai.kyzentra.in is permitted."""
+    options_res = client.options(
+        "/api/v1/syllabi",
+        headers={
+            "Origin": "https://unios.ai.kyzentra.in",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization, content-type",
+        },
+    )
+    assert options_res.status_code == 200
+    assert options_res.headers.get("access-control-allow-origin") == "https://unios.ai.kyzentra.in"
+    assert options_res.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_storage_delete_files_dual_signature():
+    """Verifies that storage_service.delete_files handles both 1-arg and 2-arg calls safely."""
+    from app.services.storage_service import storage_service
+
+    with patch("app.services.storage_service.supabase_admin.storage.from_") as mock_from:
+        mock_bucket = MagicMock()
+        mock_from.return_value = mock_bucket
+
+        # 1-arg call: delete_files(["uploads/test.pdf"])
+        storage_service.delete_files(["uploads/test.pdf"])
+        mock_from.assert_called_with("syllabi")
+        mock_bucket.remove.assert_called_with(["uploads/test.pdf"])
+
+        # 2-arg call: delete_files("custom_bucket", ["uploads/test2.pdf"])
+        storage_service.delete_files("custom_bucket", ["uploads/test2.pdf"])
+        mock_from.assert_called_with("custom_bucket")
+        mock_bucket.remove.assert_called_with(["uploads/test2.pdf"])
+

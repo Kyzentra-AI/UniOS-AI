@@ -128,7 +128,7 @@ class KIEService:
         return await KIEService._post_syllabus_request(
             "/api/v1/kie/syllabus/extract",
             json_payload={"syllabus_id": syllabus_id, "text": text},
-            timeout=60.0,
+            timeout=120.0,
         )
 
     @staticmethod

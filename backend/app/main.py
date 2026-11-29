@@ -36,9 +36,24 @@ app = FastAPI(
 )
 
 # Configure CORS for frontend access
+_cors_origins = list(dict.fromkeys([
+    *(settings.ALLOWED_REDIRECT_ORIGINS or []),
+    settings.FRONTEND_URL,
+    "https://unios.ai.kyzentra.in",
+    "https://kyzentra.in",
+    "https://unios-ai.round-paper-f740.workers.dev",
+    "https://unios-ai.onrender.com",
+    "https://unios-kie2.onrender.com",
+    "http://localhost:3000",
+    "http://localhost:8000",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:8000",
+]))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.ALLOWED_REDIRECT_ORIGINS,
+    allow_origins=[o.rstrip("/") for o in _cors_origins if o],
+    allow_origin_regex=r"^https://([a-zA-Z0-9-]+\.)*(kyzentra\.in|workers\.dev|onrender\.com)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
