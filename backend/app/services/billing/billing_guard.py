@@ -111,6 +111,66 @@ class BillingGuardService:
                     required_plan="PRO",
                 )
 
+    def _validate_quota_context(self, learner_id: str, operation: CreditOperation):
+        """
+        Loads entitlement/usage and validates module, total, and feature limits
+        without mutating billing state. Raises 429 HTTPException when exhausted.
+        """
+        spec = OPERATION_SPECS[operation]
+        ent = billing_service.get_or_create_entitlement(learner_id)
+        usage = billing_service.get_or_create_usage(learner_id)
+        sku = get_sku(ent.current_plan, ent.billing_cycle)
+
+        feature_limit: Optional[int] = None
+        feature_key_map = {
+            "mock_tests_used": ("mockTests", sku.mock_tests),
+            "ats_checks": ("atsChecks", sku.ats_checks),
+            "mock_interviews_used": ("mockInterviews", sku.mock_interviews),
+            "ai_tutor_requests": ("aiTutorRequests", usage.quotas["aiTutorRequests"].limit),
+        }
+        if spec.feature_col and spec.feature_col in feature_key_map:
+            quota_key, feature_limit = feature_key_map[spec.feature_col]
+            q_detail = usage.quotas.get(quota_key)
+            if q_detail and q_detail.remaining <= 0:
+                next_plan = "PRO" if ent.current_plan == PlanTier.BASIC else "BASIC"
+                self._raise_quota_exceeded(
+                    f"Your {quota_key} limit for this cycle has been reached. Upgrade to continue.",
+                    module=spec.module.value,
+                    required_plan=next_plan,
+                )
+
+        module_limit = sku.module_credits[spec.module.value]
+        if usage.credits and spec.credits > 0:
+            mod_detail = usage.credits.modules.get(spec.module.value)
+            if mod_detail and mod_detail.remaining < spec.credits:
+                next_plan = "PRO" if ent.current_plan == PlanTier.BASIC else "BASIC"
+                self._raise_quota_exceeded(
+                    f"Insufficient {spec.module.value} AI credits ({mod_detail.remaining} left, {spec.credits} needed).",
+                    module=spec.module.value,
+                    required_plan=next_plan,
+                )
+            if usage.credits.total_remaining < spec.credits:
+                next_plan = "PRO" if ent.current_plan == PlanTier.BASIC else "BASIC"
+                self._raise_quota_exceeded(
+                    f"Insufficient AI credits ({usage.credits.total_remaining} left, {spec.credits} needed).",
+                    module=spec.module.value,
+                    required_plan=next_plan,
+                )
+
+        return spec, ent, usage, sku, feature_limit, feature_key_map, module_limit
+
+    def check_can_consume(self, learner_id: str, operation: CreditOperation) -> None:
+        """
+        Read-only pre-flight check verifying the learner can afford `operation`
+        before queuing background AI work. Does not deduct credits.
+        """
+        try:
+            self._validate_quota_context(learner_id, operation)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(f"Pre-flight quota check skipped or unconfigured for {operation.value}: {exc}")
+
     def authorize_and_consume(
         self,
         learner_id: str,
@@ -121,47 +181,10 @@ class BillingGuardService:
         Validates module + total AI credits and optional monthly/daily feature caps,
         deducts atomically, and returns a ledger_id for refunding if downstream AI fails.
         """
-        spec = OPERATION_SPECS[operation]
         try:
-            ent = billing_service.get_or_create_entitlement(learner_id)
-            usage = billing_service.get_or_create_usage(learner_id)
-            sku = get_sku(ent.current_plan, ent.billing_cycle)
-
-            feature_limit: Optional[int] = None
-            feature_key_map = {
-                "mock_tests_used": ("mockTests", sku.mock_tests),
-                "ats_checks": ("atsChecks", sku.ats_checks),
-                "mock_interviews_used": ("mockInterviews", sku.mock_interviews),
-                "ai_tutor_requests": ("aiTutorRequests", usage.quotas["aiTutorRequests"].limit),
-            }
-            if spec.feature_col and spec.feature_col in feature_key_map:
-                quota_key, feature_limit = feature_key_map[spec.feature_col]
-                q_detail = usage.quotas.get(quota_key)
-                if q_detail and q_detail.remaining <= 0:
-                    next_plan = "PRO" if ent.current_plan == PlanTier.BASIC else "BASIC"
-                    self._raise_quota_exceeded(
-                        f"Your {quota_key} limit for this cycle has been reached. Upgrade to continue.",
-                        module=spec.module.value,
-                        required_plan=next_plan,
-                    )
-
-            module_limit = sku.module_credits[spec.module.value]
-            if usage.credits and spec.credits > 0:
-                mod_detail = usage.credits.modules.get(spec.module.value)
-                if mod_detail and mod_detail.remaining < spec.credits:
-                    next_plan = "PRO" if ent.current_plan == PlanTier.BASIC else "BASIC"
-                    self._raise_quota_exceeded(
-                        f"Insufficient {spec.module.value} AI credits ({mod_detail.remaining} left, {spec.credits} needed).",
-                        module=spec.module.value,
-                        required_plan=next_plan,
-                    )
-                if usage.credits.total_remaining < spec.credits:
-                    next_plan = "PRO" if ent.current_plan == PlanTier.BASIC else "BASIC"
-                    self._raise_quota_exceeded(
-                        f"Insufficient AI credits ({usage.credits.total_remaining} left, {spec.credits} needed).",
-                        module=spec.module.value,
-                        required_plan=next_plan,
-                    )
+            spec, ent, usage, sku, feature_limit, feature_key_map, module_limit = self._validate_quota_context(
+                learner_id, operation
+            )
 
             # Attempt atomic Postgres RPC first
             try:
@@ -236,14 +259,44 @@ class BillingGuardService:
             logger.warning(f"Quota check skipped or unconfigured for {operation.value}: {exc}")
             return None
 
-    def refund(self, ledger_id: Optional[str]) -> None:
+    def refund(
+        self,
+        ledger_id: Optional[str],
+        learner_id: Optional[str] = None,
+        operation: Optional[CreditOperation] = None,
+    ) -> None:
         """Refunds consumed credits if a downstream AI call fails."""
-        if not ledger_id:
+        if ledger_id:
+            try:
+                supabase_admin.rpc("refund_billing_quota", {"p_ledger_id": ledger_id}).execute()
+            except Exception as exc:
+                logger.warning(f"Failed to refund ledger entry {ledger_id}: {exc}")
             return
+
+        if not learner_id or not operation:
+            return
+
         try:
-            supabase_admin.rpc("refund_billing_quota", {"p_ledger_id": ledger_id}).execute()
+            spec = OPERATION_SPECS[operation]
+            usage = billing_service.get_or_create_usage(learner_id)
+            col_map = {
+                ModuleType.LEARN: "learn_credits_used",
+                ModuleType.BUILD: "build_credits_used",
+                ModuleType.LAUNCH: "launch_credits_used",
+            }
+            mod_col = col_map[spec.module]
+            current_mod_used = (
+                usage.credits.modules[spec.module.value].used
+                if usage.credits and spec.module.value in usage.credits.modules
+                else 0
+            )
+            update_payload = {
+                mod_col: max(0, current_mod_used - spec.credits),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            supabase_admin.table("billing_usage_quotas").update(update_payload).eq("learner_id", learner_id).execute()
         except Exception as exc:
-            logger.warning(f"Failed to refund ledger entry {ledger_id}: {exc}")
+            logger.warning(f"Fallback refund failed for learner {learner_id}: {exc}")
 
 
 billing_guard = BillingGuardService()

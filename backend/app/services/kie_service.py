@@ -81,27 +81,79 @@ class KIEService:
                 KIEService._reset_status_on_failure_by_user_id(user_id)
 
     @staticmethod
-    async def extract_syllabus(syllabus_id: str, text: str) -> dict | None:
+    def _syllabus_base_url() -> str:
+        """Uses KIE AI-2 base URL for syllabus OCR/extraction, falling back to KIE_BASE_URL."""
+        return (settings.KIE_AI2_BASE_URL or settings.KIE_BASE_URL).rstrip("/")
+
+    @staticmethod
+    async def _post_syllabus_request(
+        path: str,
+        *,
+        json_payload: Dict[str, Any] | None = None,
+        files: Dict[str, Any] | None = None,
+        data: Dict[str, Any] | None = None,
+        timeout: float = 60.0,
+    ) -> dict | None:
         """
-        Sends raw PDF text to KIE for syllabus extraction. Returns the parsed content if successful.
+        Shared HTTP client helper for KIE syllabus extraction endpoints.
+        Fails fast on client validation errors (400/422) without retrying.
         """
-        payload = {
-            "syllabus_id": syllabus_id,
-            "text": text
-        }
+        url = f"{KIEService._syllabus_base_url()}{path}"
         async with httpx.AsyncClient() as client:
             for attempt in range(1, 4):
                 try:
                     response = await client.post(
-                        f"{settings.KIE_BASE_URL}/api/v1/kie/syllabus/extract",
-                        json=payload,
-                        timeout=60.0
+                        url,
+                        json=json_payload,
+                        files=files,
+                        data=data,
+                        timeout=timeout,
                     )
                     response.raise_for_status()
                     return response.json()
+                except httpx.HTTPStatusError as exc:
+                    body = exc.response.text if exc.response is not None else ""
+                    logger.error(
+                        f"Attempt {attempt} failed for {path} ({exc.response.status_code}): {body}"
+                    )
+                    if exc.response.status_code in (400, 422):
+                        return None
                 except Exception as exc:
-                    logger.error(f"Attempt {attempt} failed for syllabus extraction: {exc}")
+                    logger.error(f"Attempt {attempt} failed for {path}: {exc}")
             return None
+
+    @staticmethod
+    async def extract_syllabus(syllabus_id: str, text: str) -> dict | None:
+        """Sends raw PDF text to KIE for syllabus extraction."""
+        return await KIEService._post_syllabus_request(
+            "/api/v1/kie/syllabus/extract",
+            json_payload={"syllabus_id": syllabus_id, "text": text},
+            timeout=60.0,
+        )
+
+    @staticmethod
+    async def extract_syllabus_file(
+        syllabus_id: str,
+        file_bytes: bytes,
+        filename: str,
+        content_type: str = "application/pdf",
+    ) -> dict | None:
+        """Sends raw scanned PDF or image bytes to KIE-2 OCR extraction endpoint."""
+        return await KIEService._post_syllabus_request(
+            "/api/v1/kie/syllabus/extract-file",
+            files={"file": (filename or "syllabus.pdf", file_bytes, content_type or "application/octet-stream")},
+            data={"syllabus_id": syllabus_id},
+            timeout=120.0,
+        )
+
+    @staticmethod
+    async def extract_syllabus_from_url(syllabus_id: str, file_url: str) -> dict | None:
+        """Sends a remote HTTPS syllabus file URL to KIE-2 for OCR/text extraction."""
+        return await KIEService._post_syllabus_request(
+            "/api/v1/kie/syllabus/extract",
+            json_payload={"syllabus_id": syllabus_id, "file_url": file_url},
+            timeout=120.0,
+        )
 
     @staticmethod
     async def generate_roadmap(context_payload: Dict[str, Any]) -> dict | None:
