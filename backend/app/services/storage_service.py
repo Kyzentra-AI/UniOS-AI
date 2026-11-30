@@ -56,12 +56,20 @@ class StorageService:
         return str(res or "")
 
     @classmethod
-    def delete_files(cls, bucket_name: Optional[str], storage_keys: List[str]) -> None:
-        """Best-effort purge of Supabase Storage objects (used during account deletion)."""
-        clean_keys = [k for k in storage_keys if k]
+    def delete_files(cls, bucket_name_or_keys, storage_keys: Optional[List[str]] = None) -> None:
+        """Best-effort purge of Supabase Storage objects (supports delete_files(keys) or delete_files(bucket, keys))."""
+        if storage_keys is None:
+            # Called as delete_files(keys)
+            keys = bucket_name_or_keys if isinstance(bucket_name_or_keys, list) else [bucket_name_or_keys]
+            bucket = cls.BUCKET_NAME
+        else:
+            # Called as delete_files(bucket_name, keys)
+            bucket = bucket_name_or_keys or cls.BUCKET_NAME
+            keys = storage_keys if isinstance(storage_keys, list) else [storage_keys]
+
+        clean_keys = [k for k in keys if k]
         if not clean_keys:
             return
-        bucket = bucket_name or cls.BUCKET_NAME
         try:
             supabase_admin.storage.from_(bucket).remove(clean_keys)
         except Exception as exc:
