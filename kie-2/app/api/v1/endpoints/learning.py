@@ -384,6 +384,20 @@ def plan_and_generate_lesson(context: NormalizedLearningContext) -> GeneratedLes
 
             # Section 1.2: Remove Section 6 Comprehension Check MCQ block from lesson generation
             aligned_blocks = [b for b in aligned_blocks if str(b.type).upper() != "QUIZ"]
+            if len(aligned_blocks) < 5:
+                aligned_blocks.append(
+                    LessonBlock(
+                        id=f"blk-05-practice",
+                        type="TEXT",
+                        title="Practice & Synthesis Task",
+                        content=(
+                            f"### 🎯 Knowledge Application & Synthesis\n\n"
+                            f"1. Summarize the foundational principles of **{context.topic}**.\n"
+                            f"2. Explain how these principles apply within {context.academic_domain or 'the field'}.\n"
+                            f"3. Formulate one analytical question connecting this topic to your broader study goals."
+                        ),
+                    )
+                )
             lesson.blocks = aligned_blocks
 
     except Exception as err:
@@ -405,6 +419,20 @@ def plan_and_generate_lesson(context: NormalizedLearningContext) -> GeneratedLes
         lesson.title = f"Mastering {context.topic}"
         lesson.request_id = req_id
         lesson.blocks = [b for b in lesson.blocks if str(b.type).upper() != "QUIZ"]
+        if len(lesson.blocks) < 5:
+            lesson.blocks.append(
+                LessonBlock(
+                    id=f"blk-05-practice",
+                    type="TEXT",
+                    title="Practice & Synthesis Task",
+                    content=(
+                        f"### 🎯 Knowledge Application & Synthesis\n\n"
+                        f"1. Summarize the foundational principles of **{context.topic}**.\n"
+                        f"2. Explain how these principles apply within {context.academic_domain or 'the field'}.\n"
+                        f"3. Formulate one analytical question connecting this topic to your broader study goals."
+                    ),
+                )
+            )
 
     print(f">>> [API POST /api/v1/kie/lesson/generate] Returning {len(lesson.blocks)} blocks to caller.\n")
     return lesson
