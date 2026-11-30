@@ -4,5 +4,4 @@ python-dotenv
 groq
 pypdf
 python-multipart
-pillow
-pytesseract
+httpx

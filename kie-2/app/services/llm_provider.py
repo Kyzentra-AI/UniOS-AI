@@ -1,9 +1,12 @@
 import json
+import logging
 from typing import Dict as _Dict
 import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 from app.core.config import settings
 from app.schemas import (
@@ -1995,26 +1998,80 @@ class GroqLLMProvider(BaseLLMProvider):
                 curr_content = messages[0].get("content", "")
                 messages[0]["content"] = f"{curr_content}\n\nRespond with valid JSON."
 
-        try:
-            response = self.client.chat.completions.create(**kwargs)
-            return response.choices[0].message.content or ""
-        except Exception as err:
-            err_type = type(err).__name__
-            err_msg = str(err)
-            if "RateLimit" in err_type or "429" in err_msg:
+        # Free-tier model rotation to defeat rate-limiting
+        candidate_models = [self.model]
+        for fallback_m in ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]:
+            if fallback_m != self.model and fallback_m not in candidate_models:
+                candidate_models.append(fallback_m)
+
+        for attempt_idx, candidate_model in enumerate(candidate_models):
+            call_kwargs = dict(kwargs)
+            call_kwargs["model"] = candidate_model
+            try:
+                response = self.client.chat.completions.create(**call_kwargs)
+                return response.choices[0].message.content or ""
+            except Exception as err:
+                err_type = type(err).__name__
+                err_msg = str(err)
+                is_rate_limit = "RateLimit" in err_type or "429" in err_msg or "rate_limit" in err_msg.lower()
+
+                # Rotate to next candidate model if 429 rate limit is encountered
+                if is_rate_limit and attempt_idx < len(candidate_models) - 1:
+                    logger.warning(
+                        f"[GroqLLMProvider] Model '{candidate_model}' hit 429 rate limit. Rotating to fallback model '{candidate_models[attempt_idx + 1]}'..."
+                    )
+                    time.sleep(0.3)
+                    continue
+
+                if is_rate_limit:
+                    # If Gemini API key is configured, attempt free Gemini Flash failover
+                    if getattr(settings, "GEMINI_API_KEY", None):
+                        try:
+                            gemini_resp = self._call_gemini_fallback(messages, temperature)
+                            if gemini_resp:
+                                return gemini_resp
+                        except Exception as g_err:
+                            logger.warning(f"[GroqLLMProvider] Gemini fallback failed: {g_err}")
+
+                    raise LLMProviderError(
+                        "Groq API rate limit exceeded (HTTP 429). Please retry shortly or use mock provider.",
+                        status_code=429,
+                    )
+                if "Timeout" in err_type or "Connection" in err_type:
+                    raise LLMProviderError(
+                        f"Groq API connection or timeout failure: {err_msg}",
+                        status_code=504,
+                    )
                 raise LLMProviderError(
-                    "Groq API rate limit exceeded (HTTP 429). Please retry shortly or use mock provider.",
-                    status_code=429,
+                    f"Groq LLM provider call failed ({err_type}): {err_msg}",
+                    status_code=502,
                 )
-            if "Timeout" in err_type or "Connection" in err_type:
-                raise LLMProviderError(
-                    f"Groq API connection or timeout failure: {err_msg}",
-                    status_code=504,
-                )
-            raise LLMProviderError(
-                f"Groq LLM provider call failed ({err_type}): {err_msg}",
-                status_code=502,
-            )
+
+    def _call_gemini_fallback(self, messages: list, temperature: float) -> Optional[str]:
+        """Free-tier fallback to Google Gemini Flash API when Groq models are saturated."""
+        import httpx
+
+        prompt_parts = []
+        for m in messages:
+            role = m.get("role", "user")
+            content = m.get("content", "")
+            prompt_parts.append(f"{role.upper()}: {content}")
+        combined_prompt = "\n\n".join(prompt_parts)
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={settings.GEMINI_API_KEY}"
+        payload = {
+            "contents": [{"parts": [{"text": combined_prompt}]}],
+            "generationConfig": {"temperature": temperature, "maxOutputTokens": 2048},
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            candidates = data.get("candidates", [])
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                return "".join([p.get("text", "") for p in parts if "text" in p])
+        return None
 
     def generate_pedagogy_decision(self, prompt: str) -> PedagogyDecision:
         system_instruction = (
