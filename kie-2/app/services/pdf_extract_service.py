@@ -20,6 +20,10 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
+class SyllabusOCRExtractionError(Exception):
+    """Raised when a scanned PDF or image yields no extractable text and OCR is unavailable or failed."""
+
+
 class PDFExtractService:
     """Service for extracting plain text from PDF documents and images with low-RAM cloud OCR fallback."""
 
@@ -36,6 +40,7 @@ class PDFExtractService:
 
         extracted_text_parts = []
         total_pages = 0
+        has_embedded_images = False
         try:
             import pypdf
 
@@ -48,6 +53,8 @@ class PDFExtractService:
                     page_text = page.extract_text() or ""
                     if page_text.strip():
                         extracted_text_parts.append(page_text.strip())
+                    if not has_embedded_images and len(getattr(page, "images", [])) > 0:
+                        has_embedded_images = True
                 except Exception as p_err:
                     logger.debug(f"[PDFExtractService] Page {page_num} text extraction error: {p_err}")
 
@@ -62,16 +69,32 @@ class PDFExtractService:
             return combined_text
 
         # If text is minimal or 0, the PDF is likely scanned / image-based. Run Cloud Vision / OCR.
-        logger.info(f"[PDFExtractService] Minimal text found ({len(combined_text)} chars). Attempting Cloud Vision / OCR...")
+        logger.info(
+            f"[PDFExtractService] Minimal text found ({len(combined_text)} chars, "
+            f"embedded_images={has_embedded_images}). Attempting Cloud Vision / OCR..."
+        )
         ocr_text = self._ocr_cloud_vision(pdf_bytes, mime_type="application/pdf", filename=filename)
-        if ocr_text and len(ocr_text.strip()) >= 50:
+        if ocr_text and len(ocr_text.strip()) >= 30:
             logger.info(f"[PDFExtractService] OCR extraction succeeded ({len(ocr_text)} chars)")
             return ocr_text.strip()
 
         if combined_text:
             return combined_text
 
-        # If completely empty, return filename context so downstream domain fallbacks can infer
+        # Never fabricate fake subjects from filename for scanned/image PDFs when OCR fails or is unconfigured.
+        is_scanned_document = has_embedded_images or len(pdf_bytes) > 4096
+        if is_scanned_document:
+            missing_keys = not settings.GEMINI_API_KEY and not settings.OCR_SPACE_API_KEY
+            reason = (
+                "Scanned/image-based PDF detected, but cloud OCR is not configured "
+                "(set GEMINI_API_KEY or OCR_SPACE_API_KEY on KIE-2)."
+                if missing_keys
+                else f"Could not extract readable text from scanned PDF '{filename or 'document.pdf'}' via OCR."
+            )
+            logger.error(f"[PDFExtractService] {reason}")
+            raise SyllabusOCRExtractionError(reason)
+
+        # Tiny blank PDF without embedded images (e.g., synthetic empty container)
         clean_name = re.sub(r"\.[a-zA-Z0-9]+$", "", filename or "").replace("_", " ").replace("-", " ")
         logger.warning(f"[PDFExtractService] Zero text extracted via native or OCR for '{filename}'")
         return f"Syllabus Document: {clean_name}" if clean_name else ""
@@ -105,7 +128,7 @@ class PDFExtractService:
 
         # 3. Best-effort local Tesseract fallback (safe import)
         try:
-            return self._ocr_local_tesseract_fallback(file_bytes)
+            return self._ocr_local_tesseract_fallback(file_bytes, mime_type=mime_type)
         except Exception as local_err:
             logger.debug(f"[PDFExtractService] Local Tesseract unavailable or failed: {local_err}")
 
@@ -113,72 +136,90 @@ class PDFExtractService:
 
     def _call_gemini_vision(self, file_bytes: bytes, mime_type: str) -> str:
         """Streams document directly to Google Gemini Flash API (Zero local server RAM spike)."""
-        import httpx
+        from app.services.gemini_client import call_gemini_generate_content
 
         b64_data = base64.b64encode(file_bytes).decode("utf-8")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={settings.GEMINI_API_KEY}"
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {
-                            "text": (
-                                "Transcribe and extract all academic syllabus content from this document. "
-                                "Output the full course names, subject titles, modules, units, and topic outlines. "
-                                "Keep original terminology accurately."
-                            )
-                        },
-                        {
-                            "inline_data": {
-                                "mime_type": mime_type,
-                                "data": b64_data,
-                            }
-                        },
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.1,
-                "maxOutputTokens": 4096,
+        parts = [
+            {
+                "text": (
+                    "Transcribe and extract all academic syllabus content from EVERY page of this document. "
+                    "Preserve every Course Code/Number, Subject/Course Name, Unit/Module headings, and topic details. "
+                    "Do not summarize or skip any pages or courses."
+                )
             },
-        }
+            {
+                "inline_data": {
+                    "mime_type": mime_type,
+                    "data": b64_data,
+                }
+            },
+        ]
+        return call_gemini_generate_content(parts=parts, temperature=0.1, max_output_tokens=8192, timeout=60.0) or ""
 
-        with httpx.Client(timeout=45.0) as client:
-            resp = client.post(url, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            candidates = data.get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                return "".join([p.get("text", "") for p in parts if "text" in p])
-        return ""
-
-    def _call_ocr_space(self, file_bytes: bytes, filename: str) -> str:
-        """Sends document to OCR.space REST API (< 5 MB RAM)."""
+    def _post_ocr_space_chunk(self, chunk_bytes: bytes, filename: str) -> str:
         import httpx
 
         url = "https://api.ocr.space/parse/image"
         headers = {"apikey": settings.OCR_SPACE_API_KEY}
-        files = {"file": (filename, file_bytes)}
-        data = {"isOverlayRequired": False, "detectOrientation": True, "scale": True}
+        files = {"file": (filename, chunk_bytes)}
+        data = {"isOverlayRequired": False, "detectOrientation": True, "scale": True, "OCREngine": 2}
 
         with httpx.Client(timeout=45.0) as client:
             resp = client.post(url, files=files, data=data, headers=headers)
             resp.raise_for_status()
             result = resp.json()
+            if result.get("IsErroredOnProcessing"):
+                logger.warning(f"[PDFExtractService] OCR.space processing warning: {result.get('ErrorMessage')}")
             parsed_results = result.get("ParsedResults", [])
             text_pieces = [p.get("ParsedText", "") for p in parsed_results if p.get("ParsedText")]
             return "\n\n".join(text_pieces).strip()
 
-    def _ocr_local_tesseract_fallback(self, pdf_bytes: bytes) -> str:
+    def _call_ocr_space(self, file_bytes: bytes, filename: str) -> str:
+        """Sends document to OCR.space REST API (< 5 MB RAM), splitting >3-page or >950KB PDFs into page chunks."""
+        is_pdf = file_bytes.startswith(b"%PDF") or filename.lower().endswith(".pdf")
+        if is_pdf:
+            try:
+                import pypdf
+
+                reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+                total_pages = len(reader.pages)
+                # OCR.space free tier enforces max 3 pages and 1 MB per request
+                if total_pages > 3 or len(file_bytes) > 950_000:
+                    chunk_texts = []
+                    for page_idx in range(total_pages):
+                        writer = pypdf.PdfWriter()
+                        writer.add_page(reader.pages[page_idx])
+                        buf = io.BytesIO()
+                        writer.write(buf)
+                        single_page_bytes = buf.getvalue()
+                        if len(single_page_bytes) > 980_000:
+                            logger.warning(
+                                f"[PDFExtractService] Page {page_idx + 1} ({len(single_page_bytes)} bytes) exceeds OCR.space 1 MB free limit."
+                            )
+                            continue
+                        page_txt = self._post_ocr_space_chunk(single_page_bytes, f"page_{page_idx + 1}.pdf")
+                        if page_txt:
+                            chunk_texts.append(page_txt)
+                    return "\n\n".join(chunk_texts).strip()
+            except Exception as split_err:
+                logger.warning(f"[PDFExtractService] Failed splitting PDF for OCR.space: {split_err}")
+
+        return self._post_ocr_space_chunk(file_bytes, filename)
+
+    def _ocr_local_tesseract_fallback(self, file_bytes: bytes, mime_type: str = "application/pdf") -> str:
         """Lightweight local Tesseract fallback for environments where installed."""
         try:
-            import pypdf
             from PIL import Image
             import pytesseract
 
+            if mime_type.startswith("image/"):
+                pil_img = Image.open(io.BytesIO(file_bytes))
+                return (pytesseract.image_to_string(pil_img) or "").strip()
+
+            import pypdf
+
             ocr_results = []
-            reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+            reader = pypdf.PdfReader(io.BytesIO(file_bytes))
             for page in reader.pages:
                 images = getattr(page, "images", [])
                 for img in images:
@@ -205,12 +246,17 @@ class PDFExtractService:
             mime_type = "image/jpeg"
 
         cloud_text = self._ocr_cloud_vision(image_bytes, mime_type=mime_type, filename=filename)
-        if cloud_text and len(cloud_text.strip()) >= 30:
+        if cloud_text and len(cloud_text.strip()) >= 20:
             logger.info(f"[PDFExtractService] Image OCR extracted {len(cloud_text)} chars")
             return cloud_text.strip()
 
-        clean_name = re.sub(r"\.[a-zA-Z0-9]+$", "", filename or "").replace("_", " ").replace("-", " ")
-        return f"Syllabus Image Document: {clean_name}" if clean_name else ""
+        missing_keys = not settings.GEMINI_API_KEY and not settings.OCR_SPACE_API_KEY
+        reason = (
+            "Image syllabus uploaded, but cloud OCR is not configured (set GEMINI_API_KEY or OCR_SPACE_API_KEY on KIE-2)."
+            if missing_keys
+            else f"Could not extract readable text from image '{filename or 'image'}' via OCR."
+        )
+        raise SyllabusOCRExtractionError(reason)
 
     def extract_text_from_base64(
         self, base64_str: str, filename: Optional[str] = None
