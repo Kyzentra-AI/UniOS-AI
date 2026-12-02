@@ -78,7 +78,8 @@ class PDFExtractService:
             logger.info(f"[PDFExtractService] OCR extraction succeeded ({len(ocr_text)} chars)")
             return ocr_text.strip()
 
-        if combined_text:
+        # Only return partial native text if substantial (>= 25 chars); ignore 1-2 digit page number noise ("4").
+        if combined_text and len(combined_text) >= 25:
             return combined_text
 
         # Never fabricate fake subjects from filename for scanned/image PDFs when OCR fails or is unconfigured.
@@ -112,7 +113,7 @@ class PDFExtractService:
         if settings.GEMINI_API_KEY:
             try:
                 gemini_text = self._call_gemini_vision(file_bytes, mime_type)
-                if gemini_text and len(gemini_text.strip()) >= 50:
+                if gemini_text and len(gemini_text.strip()) >= 30:
                     return gemini_text.strip()
             except Exception as g_err:
                 logger.warning(f"[PDFExtractService] Gemini Vision OCR failed: {g_err}")
@@ -121,7 +122,7 @@ class PDFExtractService:
         if settings.OCR_SPACE_API_KEY:
             try:
                 ocr_space_text = self._call_ocr_space(file_bytes, filename or "syllabus.pdf")
-                if ocr_space_text and len(ocr_space_text.strip()) >= 50:
+                if ocr_space_text and len(ocr_space_text.strip()) >= 30:
                     return ocr_space_text.strip()
             except Exception as ocr_err:
                 logger.warning(f"[PDFExtractService] OCR.space API failed: {ocr_err}")
@@ -134,6 +135,60 @@ class PDFExtractService:
 
         return ""
 
+    def extract_syllabus_json_via_gemini(
+        self, file_bytes: bytes, mime_type: str = "application/pdf", filename: Optional[str] = None
+    ) -> Optional[dict]:
+        """
+        Single-shot multimodal syllabus extraction via Gemini Flash.
+        Reads all pages directly via inline_data and outputs structured JSON subjects/topics,
+        eliminating double LLM hops and Groq token limits.
+        """
+        if not settings.GEMINI_API_KEY or not file_bytes:
+            return None
+
+        import json
+        from app.services.gemini_client import call_gemini_generate_content
+        from app.services.llm_provider import extract_json_payload
+
+        b64_data = base64.b64encode(file_bytes).decode("utf-8")
+        parts = [
+            {
+                "text": (
+                    "You are the UniOS Curriculum & Syllabus Parser. Read EVERY page of this document carefully "
+                    "and extract ALL distinct academic courses/subjects and their constituent units/topics.\n"
+                    "Rules:\n"
+                    "1. Each Course/Paper (e.g. 'Mobile Commerce', 'Entrepreneurship Development', 'Brand Management', 'Retail Marketing') must be a separate entry in 'subjects'.\n"
+                    "2. Each course's 'topics' list must contain its Units/Modules/Chapters (e.g. 'Unit I: E-Commerce Concepts', 'Unit II: M-Commerce Technology').\n"
+                    "3. Do NOT include 'Course Objectives' or 'Course Outcomes' as standalone subjects.\n"
+                    "4. Do NOT skip middle or trailing pages.\n"
+                    'Return strictly valid JSON: {"subjects": [{"name": "<Course Name>", "topics": ["<Unit/Topic 1>", "..."]}]}'
+                )
+            },
+            {
+                "inline_data": {
+                    "mime_type": mime_type,
+                    "data": b64_data,
+                }
+            },
+        ]
+        raw = call_gemini_generate_content(
+            parts=parts,
+            temperature=0.1,
+            max_output_tokens=8192,
+            timeout=60.0,
+            response_mime_type="application/json",
+        )
+        if not raw:
+            return None
+        try:
+            cleaned = extract_json_payload(raw)
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict) and isinstance(parsed.get("subjects"), list) and len(parsed["subjects"]) > 0:
+                return parsed
+        except Exception as parse_err:
+            logger.warning(f"[PDFExtractService] Gemini structured JSON parse fallback for '{filename}': {parse_err}")
+        return None
+
     def _call_gemini_vision(self, file_bytes: bytes, mime_type: str) -> str:
         """Streams document directly to Google Gemini Flash API (Zero local server RAM spike)."""
         from app.services.gemini_client import call_gemini_generate_content
@@ -142,7 +197,8 @@ class PDFExtractService:
         parts = [
             {
                 "text": (
-                    "Transcribe and extract all academic syllabus content from EVERY page of this document. "
+                    "Transcribe and extract all academic syllabus content from EVERY page of this document as plain text. "
+                    "Do NOT wrap text in markdown bolding (**) or ### headings. "
                     "Preserve every Course Code/Number, Subject/Course Name, Unit/Module headings, and topic details. "
                     "Do not summarize or skip any pages or courses."
                 )

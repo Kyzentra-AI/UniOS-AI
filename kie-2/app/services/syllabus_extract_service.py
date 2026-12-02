@@ -45,9 +45,55 @@ class SyllabusExtractService:
         filename: Optional[str] = None,
         content_type: Optional[str] = None,
     ) -> SyllabusExtractResponse:
-        """Extracts text from PDF/image bytes via pypdf/OCR and parses curriculum subjects."""
+        """Extracts syllabus curriculum from PDF/image bytes using digital stream, Gemini 1-shot vision, or OCR fallback."""
         from app.services.pdf_extract_service import get_pdf_extract_service
+
         pdf_service = get_pdf_extract_service()
+
+        # Check fast digital PDF path first (~12 MB RAM, 0 external API calls)
+        is_image = (
+            file_bytes.startswith(b"\x89PNG")
+            or file_bytes.startswith(b"\xff\xd8\xff")
+            or (filename and filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff")))
+            or (content_type and "image" in content_type.lower())
+        )
+        if not is_image and settings.GEMINI_API_KEY:
+            try:
+                import io as _io
+                import pypdf as _pypdf
+
+                reader = _pypdf.PdfReader(_io.BytesIO(file_bytes))
+                native_text = "\n\n".join(
+                    (p.extract_text() or "").strip() for p in reader.pages if (p.extract_text() or "").strip()
+                ).strip()
+                if len(native_text) >= 80:
+                    logger.info(f"[SyllabusExtractService] Fast digital PDF path ({len(native_text)} chars)")
+                    return self.extract(syllabus_id, native_text)
+            except Exception:
+                pass
+
+        # For scanned PDFs or images, try 1-shot multimodal Gemini JSON extraction when configured
+        if settings.GEMINI_API_KEY:
+            mime_type = "application/pdf"
+            if is_image:
+                mime_type = "image/jpeg" if (filename and filename.lower().endswith((".jpg", ".jpeg"))) else "image/png"
+            gemini_json = pdf_service.extract_syllabus_json_via_gemini(file_bytes, mime_type=mime_type, filename=filename)
+            if gemini_json and isinstance(gemini_json.get("subjects"), list) and len(gemini_json["subjects"]) > 0:
+                try:
+                    parsed = SyllabusExtractResponse.model_validate(gemini_json)
+                    valid_subjects = []
+                    for s in parsed.subjects:
+                        if not s.topics:
+                            s.topics = [f"{s.name} Fundamentals", f"{s.name} Practical Applications"]
+                        valid_subjects.append(s)
+                    if valid_subjects:
+                        logger.info(
+                            f"[SyllabusExtractService] Gemini 1-shot extracted {len(valid_subjects)} subjects for '{syllabus_id}'"
+                        )
+                        return SyllabusExtractResponse(subjects=valid_subjects)
+                except Exception as val_err:
+                    logger.warning(f"[SyllabusExtractService] Gemini 1-shot validation failed ({val_err}); falling back to text OCR.")
+
         extracted_text = pdf_service.extract_from_bytes(file_bytes, filename=filename, content_type=content_type)
         logger.info(f"[SyllabusExtractService] Extracted {len(extracted_text)} chars from binary payload for '{syllabus_id}'")
         return self.extract(syllabus_id, extracted_text)
@@ -109,7 +155,7 @@ class SyllabusExtractService:
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": user_prompt},
                 ],
-                max_tokens=1800,
+                max_tokens=3000,
                 temperature=0.1,
             )
 
@@ -139,18 +185,34 @@ class SyllabusExtractService:
             return SyllabusExtractResponse(subjects=valid_subjects)
         return None
 
+    @staticmethod
+    def _strip_markdown_line(raw_line: str) -> str:
+        """Strips common Markdown headings/bolding/list markers from OCR text lines."""
+        line = raw_line.strip()
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = re.sub(r"^[\*\-\•]+\s+", "", line)
+        line = line.replace("**", "").replace("__", "").strip()
+        return line
+
     def _extract_deterministic(self, syllabus_id: str, text: str) -> SyllabusExtractResponse:
         """
         Robust line-based parsing engine supporting both multi-course university syllabi
-        (COURSE NO. ... -> Title -> UNIT - I/II/III...) and single-subject unit outlines.
+        (COURSE NO. ... -> Title -> UNIT - I/II/III...) and single-subject unit outlines,
+        including Markdown-formatted OCR transcripts.
         """
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        raw_lines = [self._strip_markdown_line(ln) for ln in text.splitlines()]
+        lines = [
+            ln for ln in raw_lines
+            if ln
+            and not re.match(r"^(?:page\s*\d+|here is the (?:extracted|transcribed)|---+$)", ln, re.IGNORECASE)
+        ]
         subjects: List[SyllabusSubject] = []
 
         course_marker_re = re.compile(
             r"^(?:course\s*(?:no\.?|code|title)?|paper\s*(?:no\.?|code)?|subject)\s*[-:#\.]*\s*[A-Z0-9\-\s]{2,25}$",
             re.IGNORECASE,
         )
+        paren_course_re = re.compile(r"^\([A-Z0-9]+\)\s+[A-Za-z][A-Za-z0-9\s,&/\-\(\)]{2,70}$")
         boilerplate_re = re.compile(
             r"^(?:course\s+objectives?|course\s+outcomes?|after\s+studying|learning\s+outcomes?|references?|text\s*books?)\b",
             re.IGNORECASE,
@@ -160,8 +222,8 @@ class SyllabusExtractService:
             re.IGNORECASE,
         )
 
-        # First pass: detect whether explicit COURSE NO. headers exist
-        has_course_headers = any(course_marker_re.match(ln) for ln in lines)
+        # First pass: detect whether explicit COURSE NO. headers or parenthesized course titles exist
+        has_course_headers = any(course_marker_re.match(ln) or paren_course_re.match(ln) for ln in lines)
 
         current_subject_name: Optional[str] = None
         current_topics: List[str] = []
@@ -183,8 +245,10 @@ class SyllabusExtractService:
                 in_boilerplate = False
                 continue
 
-            if expect_course_title:
-                # Next non-empty line after COURSE NO. is the course title (e.g. "MOBILE COMMERCE")
+            if expect_course_title or paren_course_re.match(line):
+                if paren_course_re.match(line) and not expect_course_title and current_subject_name and current_topics:
+                    subjects.append(SyllabusSubject(name=current_subject_name, topics=current_topics[:12]))
+                    current_topics = []
                 cleaned_title = re.sub(r"^\([A-Za-z0-9]+\)\s*", "", line).strip()
                 cleaned_title = re.sub(r"\s*\([A-Za-z]\)$", "", cleaned_title).strip()
                 if len(cleaned_title) >= 3:

@@ -204,15 +204,90 @@ class TestSyllabusOCRExtraction(unittest.TestCase):
         self.assertEqual(len(parsed.subjects[0].topics), 4)
         self.assertEqual(len(parsed.subjects[1].topics), 5)
 
+    def test_deterministic_parser_handles_markdown_ocr_output(self):
+        """Verify Markdown-decorated OCR text (### Page 1, **COURSE NO.**, **UNIT - I**) still parses cleanly."""
+        svc = get_syllabus_extract_service()
+        md_text = """
+### Page 1
+**COURSE NO. GE -501**
+**MOBILE COMMERCE**
+**UNIT - I : E-COMMERCE CONCEPTS :** Anytime commerce
+**UNIT - II : M-COMMERCE TECHNOLOGY :** GPS, WAP
+
+### Page 2
+**(B) BRAND MANAGEMENT (M)**
+**UNIT - I: INTRODUCTION TO BRAND MANAGEMENT** - Concept
+**UNIT - II: BRAND AWARENESS** - AIDA Model
+"""
+        parsed = svc._extract_deterministic("syl_md_bba", md_text)
+        names = [s.name.lower() for s in parsed.subjects]
+        self.assertEqual(names, ["mobile commerce", "brand management"])
+        self.assertEqual(len(parsed.subjects[0].topics), 2)
+        self.assertEqual(len(parsed.subjects[1].topics), 2)
+
+    def test_gemini_one_shot_json_extracts_scanned_pdf_even_in_mock_llm_mode(self):
+        """Verify Gemini 1-shot multimodal JSON extracts full scanned PDF even when LLM_PROVIDER=mock."""
+        pdf_bytes = create_scanned_image_pdf_bytes()
+        files = {
+            "file": ("BBA_Semester_5_Marketing_Syllabus.pdf", pdf_bytes, "application/pdf")
+        }
+        data = {"syllabus_id": "syl_oneshot"}
+        gemini_payload = {
+            "subjects": [
+                {"name": "Mobile Commerce", "topics": ["Unit I: E-Commerce Concepts", "Unit II: M-Commerce Technology"]},
+                {"name": "Entrepreneurship Development", "topics": ["Unit I: Entrepreneur and Entrepreneurship"]},
+                {"name": "Brand Management", "topics": ["Unit I: Introduction to Brand Management"]},
+                {"name": "Retail Marketing", "topics": ["Unit I: Introduction to Retail Management"]},
+            ]
+        }
+
+        with patch("app.services.syllabus_extract_service.settings.GEMINI_API_KEY", "test-gemini-key"), \
+             patch("app.services.syllabus_extract_service.settings.LLM_PROVIDER", "mock"), \
+             patch.object(self.pdf_service, "extract_syllabus_json_via_gemini", return_value=gemini_payload):
+            resp = self.client.post("/api/v1/kie/syllabus/extract-file", files=files, data=data)
+
+        self.assertEqual(resp.status_code, 200)
+        result = resp.json()
+        self.assertEqual(len(result["subjects"]), 4)
+        self.assertEqual(result["subjects"][0]["name"], "Mobile Commerce")
+
+    def test_scanned_pdf_with_page_number_noise_returns_422_when_ocr_fails(self):
+        """Verify scanned PDF with only 1-2 char page number ('4') does NOT fall back to fake 200 OK when OCR fails."""
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.utils import ImageReader
+        from PIL import Image
+
+        img = Image.new("RGB", (600, 200), color="white")
+        img_buf = io.BytesIO()
+        img.save(img_buf, format="PNG")
+        img_buf.seek(0)
+        pdf_buf = io.BytesIO()
+        c = canvas.Canvas(pdf_buf, pagesize=(600, 200))
+        c.drawImage(ImageReader(img_buf), 0, 0, width=600, height=200)
+        c.drawString(300, 10, "4")
+        c.save()
+
+        files = {"file": ("BBA_Semester_5_Marketing_Syllabus.pdf", pdf_buf.getvalue(), "application/pdf")}
+        with patch("app.services.pdf_extract_service.settings.GEMINI_API_KEY", ""), \
+             patch("app.services.pdf_extract_service.settings.OCR_SPACE_API_KEY", ""), \
+             patch.object(self.pdf_service, "_ocr_local_tesseract_fallback", return_value=""):
+            resp = self.client.post("/api/v1/kie/syllabus/extract-file", files=files, data={"syllabus_id": "syl_noise"})
+        self.assertEqual(resp.status_code, 422)
+
     def test_gemini_client_rotates_past_404_model(self):
-        """Verify Gemini REST client discovers active Flash models if primary model returns 404."""
+        """Verify Gemini REST client discovers active Flash models in priority order (full before lite) if primary 404s."""
         from app.services import gemini_client
 
         gemini_client._cached_discovered_models = None
         resp_404 = MagicMock(status_code=404, text="model not found")
         resp_models = MagicMock(
             status_code=200,
-            json=lambda: {"models": [{"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]}]},
+            json=lambda: {
+                "models": [
+                    {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            },
         )
         resp_models.raise_for_status = lambda: None
         resp_200 = MagicMock(
@@ -229,6 +304,9 @@ class TestSyllabusOCRExtraction(unittest.TestCase):
 
             out = gemini_client.call_gemini_generate_content(parts=[{"text": "hi"}])
 
+        # Verify gemini-3.8-flash (sorted first by priority) was called directly after primary 404, before -lite
+        second_called_url = client_inst.post.call_args_list[1][0][0]
+        self.assertIn("gemini-3.8-flash", second_called_url)
         self.assertEqual(out, "COURSE NO. GE-501\nMOBILE COMMERCE")
 
     def test_get_route_guidance(self):
