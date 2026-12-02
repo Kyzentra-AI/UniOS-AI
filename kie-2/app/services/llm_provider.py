@@ -2049,7 +2049,7 @@ class GroqLLMProvider(BaseLLMProvider):
 
     def _call_gemini_fallback(self, messages: list, temperature: float) -> Optional[str]:
         """Free-tier fallback to Google Gemini Flash API when Groq models are saturated."""
-        import httpx
+        from app.services.gemini_client import call_gemini_generate_content
 
         prompt_parts = []
         for m in messages:
@@ -2058,20 +2058,12 @@ class GroqLLMProvider(BaseLLMProvider):
             prompt_parts.append(f"{role.upper()}: {content}")
         combined_prompt = "\n\n".join(prompt_parts)
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={settings.GEMINI_API_KEY}"
-        payload = {
-            "contents": [{"parts": [{"text": combined_prompt}]}],
-            "generationConfig": {"temperature": temperature, "maxOutputTokens": 2048},
-        }
-        with httpx.Client(timeout=20.0) as client:
-            resp = client.post(url, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            candidates = data.get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                return "".join([p.get("text", "") for p in parts if "text" in p])
-        return None
+        return call_gemini_generate_content(
+            parts=[{"text": combined_prompt}],
+            temperature=temperature,
+            max_output_tokens=2048,
+            timeout=25.0,
+        )
 
     def generate_pedagogy_decision(self, prompt: str) -> PedagogyDecision:
         system_instruction = (

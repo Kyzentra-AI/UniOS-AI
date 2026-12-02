@@ -4,7 +4,7 @@ from typing import Optional
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 
 from app.schemas.syllabus import SyllabusExtractRequest, SyllabusExtractResponse
-from app.services.pdf_extract_service import get_pdf_extract_service
+from app.services.pdf_extract_service import SyllabusOCRExtractionError, get_pdf_extract_service
 from app.services.syllabus_extract_service import get_syllabus_extract_service
 
 logger = logging.getLogger(__name__)
@@ -84,30 +84,38 @@ def extract_syllabus(request: SyllabusExtractRequest) -> SyllabusExtractResponse
     pdf_service = get_pdf_extract_service()
 
     # 1. Direct text provided by backend
-    if request.text and request.text.strip():
-        logger.info(f"[API POST /api/v1/kie/syllabus/extract] Processing text payload for '{request.syllabus_id}' ({len(request.text)} chars)")
-        raw_text = request.text.strip()
-
-    # 2. Base64-encoded PDF or image provided
-    elif request.file_base64 or request.pdf_base64:
-        b64_data = request.file_base64 or request.pdf_base64
-        logger.info(f"[API POST /api/v1/kie/syllabus/extract] Processing Base64 PDF/image for '{request.syllabus_id}' ({len(b64_data)} chars)")
-        raw_text = pdf_service.extract_text_from_base64(b64_data, filename=request.filename)
-
-    # 3. Public or pre-signed URL provided
-    elif request.file_url or request.pdf_url:
-        doc_url = request.file_url or request.pdf_url
-        logger.info(f"[API POST /api/v1/kie/syllabus/extract] Downloading document from URL for '{request.syllabus_id}': {doc_url[:80]}...")
-        raw_text = pdf_service.extract_from_url(doc_url, filename=request.filename)
-
-    else:
-        logger.warning(f"[API POST /api/v1/kie/syllabus/extract] No text, base64, or url provided for '{request.syllabus_id}'; applying fallback.")
-        raw_text = request.filename or "General Academic Curriculum"
-
     try:
+        if request.text and request.text.strip():
+            logger.info(f"[API POST /api/v1/kie/syllabus/extract] Processing text payload for '{request.syllabus_id}' ({len(request.text)} chars)")
+            raw_text = request.text.strip()
+
+        # 2. Base64-encoded PDF or image provided
+        elif request.file_base64 or request.pdf_base64:
+            b64_data = request.file_base64 or request.pdf_base64
+            logger.info(f"[API POST /api/v1/kie/syllabus/extract] Processing Base64 PDF/image for '{request.syllabus_id}' ({len(b64_data)} chars)")
+            raw_text = pdf_service.extract_text_from_base64(b64_data, filename=request.filename)
+
+        # 3. Public or pre-signed URL provided
+        elif request.file_url or request.pdf_url:
+            doc_url = request.file_url or request.pdf_url
+            logger.info(f"[API POST /api/v1/kie/syllabus/extract] Downloading document from URL for '{request.syllabus_id}': {doc_url[:80]}...")
+            raw_text = pdf_service.extract_from_url(doc_url, filename=request.filename)
+
+        else:
+            logger.warning(f"[API POST /api/v1/kie/syllabus/extract] No text, base64, or url provided for '{request.syllabus_id}'; applying fallback.")
+            raw_text = request.filename or "General Academic Curriculum"
+
         response = syllabus_service.extract(request.syllabus_id, raw_text)
         logger.info(f"[API POST /api/v1/kie/syllabus/extract] Extracted {len(response.subjects)} subjects for '{request.syllabus_id}'")
         return response
+    except SyllabusOCRExtractionError as ocr_err:
+        logger.warning(f"[API POST /api/v1/kie/syllabus/extract] OCR extraction failed: {ocr_err}")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ocr_err),
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[API POST /api/v1/kie/syllabus/extract] Failed to extract syllabus: {e}", exc_info=True)
         raise HTTPException(
@@ -180,6 +188,14 @@ async def extract_syllabus_from_file(
         )
         logger.info(f"[API POST /api/v1/kie/syllabus/extract-file] Extracted {len(response.subjects)} subjects from file '{filename}'")
         return response
+    except SyllabusOCRExtractionError as ocr_err:
+        logger.warning(f"[API POST /api/v1/kie/syllabus/extract-file] OCR extraction failed for '{filename}': {ocr_err}")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ocr_err),
+        )
+    except HTTPException:
+        raise
     except Exception as err:
         logger.error(f"[API POST /api/v1/kie/syllabus/extract-file] Error extracting syllabus from file: {err}", exc_info=True)
         raise HTTPException(

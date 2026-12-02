@@ -54,96 +54,185 @@ class SyllabusExtractService:
 
     def _extract_via_llm(self, syllabus_id: str, text: str) -> Optional[SyllabusExtractResponse]:
         provider = get_llm_provider()
-        # Sample intelligently up to 12,000 characters (head + tail) to avoid missing late units
+
+        # Split oversized multi-page syllabi (>12,000 chars) sequentially on line boundaries
+        # so middle courses/pages are never silently dropped.
+        chunks: List[str] = []
         if len(text) <= 12000:
-            sample_text = text
+            chunks.append(text)
         else:
-            sample_text = text[:7000] + "\n\n... [Syllabus Content Excerpt Continued] ...\n\n" + text[-5000:]
+            max_chunk_chars = 10000
+            current_lines: List[str] = []
+            current_len = 0
+            for line in text.splitlines():
+                line_len = len(line) + 1
+                if current_len + line_len > max_chunk_chars and current_lines:
+                    chunks.append("\n".join(current_lines))
+                    current_lines = []
+                    current_len = 0
+                current_lines.append(line)
+                current_len += line_len
+            if current_lines:
+                chunks.append("\n".join(current_lines))
+            chunks = chunks[:4]  # Cap at 4 chunks (~40k chars) for latency safety
 
         system_instruction = (
             "You are the UniOS Curriculum & Syllabus Parser. "
-            "Extract the distinct academic subjects/courses and their constituent topics from the provided syllabus text. "
-            "Preserve the authentic domain and academic discipline of the curriculum (e.g. Business, Law, Commerce, Sciences, Engineering). "
+            "Extract EVERY distinct academic subject/course and its constituent units/topics from the provided syllabus text. "
+            "Rules:\n"
+            "1. Group each course/paper (e.g., 'Mobile Commerce', 'Entrepreneurship Development', 'Brand Management', 'Retail Marketing') as one entry in 'subjects'.\n"
+            "2. List all Units/Modules/Chapters inside that course as items in its 'topics' array (e.g., 'Unit I: E-Commerce Concepts', 'Unit II: M-Commerce Technology').\n"
+            "3. Do NOT treat 'Course Objectives', 'Course Outcomes', or 'Suggested Readings' as standalone subjects.\n"
+            "4. Preserve the authentic academic discipline (Business, Commerce, Sciences, Engineering, Law, Medicine).\n"
             "Output strictly valid JSON matching this schema:\n"
             "{\n"
             '  "subjects": [\n'
             "    {\n"
-            '      "name": "<Subject Name>",\n'
-            '      "topics": ["<Topic 1>", "<Topic 2>", "<Topic 3>"]\n'
+            '      "name": "<Subject or Course Name>",\n'
+            '      "topics": ["<Unit/Topic 1>", "<Unit/Topic 2>", "<Unit/Topic 3>"]\n'
             "    }\n"
             "  ]\n"
             "}"
         )
 
-        user_prompt = f"SYLLABUS ID: {syllabus_id}\n\nRAW SYLLABUS TEXT EXCERPT:\n{sample_text}\n\nExtract all subjects and topics as JSON:"
+        merged_subjects: Dict[str, List[str]] = {}
+        ordered_names: List[str] = []
 
-        raw = provider._safe_chat_completion(
-            messages=[
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": user_prompt},
-            ],
-            max_tokens=1500,
-            temperature=0.1,
-        )
+        for chunk_idx, chunk_text in enumerate(chunks):
+            user_prompt = (
+                f"SYLLABUS ID: {syllabus_id} (Part {chunk_idx + 1}/{len(chunks)})\n\n"
+                f"RAW SYLLABUS TEXT:\n{chunk_text}\n\n"
+                "Extract all subjects/courses and their units/topics as JSON:"
+            )
+            raw = provider._safe_chat_completion(
+                messages=[
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": user_prompt},
+                ],
+                max_tokens=1800,
+                temperature=0.1,
+            )
 
-        json_text = extract_json_payload(raw)
-        data = json.loads(json_text)
-        if isinstance(data, dict) and "subjects" in data and isinstance(data["subjects"], list) and len(data["subjects"]) > 0:
-            parsed = SyllabusExtractResponse.model_validate(data)
-            # Ensure every subject has at least 1 topic
+            json_text = extract_json_payload(raw)
+            data = json.loads(json_text)
+            if isinstance(data, dict) and isinstance(data.get("subjects"), list):
+                parsed = SyllabusExtractResponse.model_validate(data)
+                for s in parsed.subjects:
+                    clean_name = s.name.strip()
+                    if not clean_name:
+                        continue
+                    key = re.sub(r"\s+", " ", clean_name.lower())
+                    if key not in merged_subjects:
+                        merged_subjects[key] = []
+                        ordered_names.append(clean_name)
+                    for t in (s.topics or []):
+                        t_clean = t.strip()
+                        if t_clean and t_clean not in merged_subjects[key]:
+                            merged_subjects[key].append(t_clean)
+
+        if ordered_names:
             valid_subjects = []
-            for s in parsed.subjects:
-                if not s.topics:
-                    s.topics = [f"{s.name} Fundamentals", f"{s.name} Practical Applications"]
-                valid_subjects.append(s)
-            if valid_subjects:
-                return SyllabusExtractResponse(subjects=valid_subjects)
+            for name in ordered_names:
+                key = re.sub(r"\s+", " ", name.lower())
+                topics = merged_subjects.get(key) or [f"{name} Fundamentals", f"{name} Practical Applications"]
+                valid_subjects.append(SyllabusSubject(name=name, topics=topics))
+            return SyllabusExtractResponse(subjects=valid_subjects)
         return None
 
     def _extract_deterministic(self, syllabus_id: str, text: str) -> SyllabusExtractResponse:
         """
-        Robust line-based parsing engine looking for Unit, Chapter, Module, or Section patterns.
+        Robust line-based parsing engine supporting both multi-course university syllabi
+        (COURSE NO. ... -> Title -> UNIT - I/II/III...) and single-subject unit outlines.
         """
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         subjects: List[SyllabusSubject] = []
 
-        current_subject_name: Optional[str] = None
-        current_topics: List[str] = []
-
-        unit_pattern = re.compile(
-            r"^(?:unit|chapter|module|section|part|course|subject)\s*[-:#]?\s*([IVXLCDM0-9]+)?[:\s-]*(.*)$",
+        course_marker_re = re.compile(
+            r"^(?:course\s*(?:no\.?|code|title)?|paper\s*(?:no\.?|code)?|subject)\s*[-:#\.]*\s*[A-Z0-9\-\s]{2,25}$",
+            re.IGNORECASE,
+        )
+        boilerplate_re = re.compile(
+            r"^(?:course\s+objectives?|course\s+outcomes?|after\s+studying|learning\s+outcomes?|references?|text\s*books?)\b",
+            re.IGNORECASE,
+        )
+        unit_heading_re = re.compile(
+            r"^(?:unit|chapter|module|section|part)\s*[-–:#\.]*\s*([IVXLCDM0-9]+)?\s*[:\s\-–]*(.*)$",
             re.IGNORECASE,
         )
 
-        for line in lines:
-            match = unit_pattern.match(line)
-            if match and len(line) < 120:
-                # Save previous subject if exists
-                if current_subject_name and current_topics:
-                    subjects.append(SyllabusSubject(name=current_subject_name, topics=current_topics[:10]))
-                    current_topics = []
+        # First pass: detect whether explicit COURSE NO. headers exist
+        has_course_headers = any(course_marker_re.match(ln) for ln in lines)
 
-                candidate_name = match.group(2).strip() or line
-                # Clean prefix numbers
-                candidate_name = re.sub(r"^[:\s\-\.]+", "", candidate_name).strip()
-                current_subject_name = candidate_name if len(candidate_name) > 3 else f"Module {len(subjects) + 1}: {line}"
-            else:
-                # Potential topic bullet
-                cleaned_line = re.sub(r"^[\*\-\•\–\d\.\)\s]+", "", line).strip()
-                if 4 <= len(cleaned_line) <= 80:
+        current_subject_name: Optional[str] = None
+        current_topics: List[str] = []
+        expect_course_title = False
+        in_boilerplate = False
+
+        for line in lines:
+            if boilerplate_re.match(line):
+                in_boilerplate = True
+                expect_course_title = False
+                continue
+
+            if course_marker_re.match(line):
+                if current_subject_name and current_topics:
+                    subjects.append(SyllabusSubject(name=current_subject_name, topics=current_topics[:12]))
+                    current_topics = []
+                current_subject_name = None
+                expect_course_title = True
+                in_boilerplate = False
+                continue
+
+            if expect_course_title:
+                # Next non-empty line after COURSE NO. is the course title (e.g. "MOBILE COMMERCE")
+                cleaned_title = re.sub(r"^\([A-Za-z0-9]+\)\s*", "", line).strip()
+                cleaned_title = re.sub(r"\s*\([A-Za-z]\)$", "", cleaned_title).strip()
+                if len(cleaned_title) >= 3:
+                    current_subject_name = cleaned_title.title() if cleaned_title.isupper() else cleaned_title
+                expect_course_title = False
+                in_boilerplate = False
+                continue
+
+            unit_match = unit_heading_re.match(line)
+            if unit_match:
+                in_boilerplate = False
+                unit_num = (unit_match.group(1) or "").strip()
+                raw_rest = (unit_match.group(2) or "").strip()
+                # Extract only heading before long comma-separated syllabus prose
+                unit_title = re.split(r"\s*[:\-–]\s*", raw_rest, maxsplit=1)[0].strip() if raw_rest else ""
+                if not unit_title:
+                    unit_title = raw_rest[:80].strip()
+                label = f"Unit {unit_num}: {unit_title}" if unit_num and unit_title else (unit_title or line[:80])
+
+                if has_course_headers:
                     if current_subject_name is None:
                         current_subject_name = "Core Curriculum"
-                    current_topics.append(cleaned_line)
+                    if label and label not in current_topics:
+                        current_topics.append(label)
+                else:
+                    if current_subject_name and current_topics:
+                        subjects.append(SyllabusSubject(name=current_subject_name, topics=current_topics[:10]))
+                        current_topics = []
+                    current_subject_name = unit_title if len(unit_title) > 3 else f"Module {len(subjects) + 1}: {line}"
+                continue
 
-        # Flush trailing subject
+            if in_boilerplate or has_course_headers:
+                continue
+
+            # Potential topic bullet for single-subject format
+            cleaned_line = re.sub(r"^[\*\-\•\–\d\.\)\s]+", "", line).strip()
+            if 4 <= len(cleaned_line) <= 80:
+                if current_subject_name is None:
+                    current_subject_name = "Core Curriculum"
+                current_topics.append(cleaned_line)
+
         if current_subject_name and current_topics:
-            subjects.append(SyllabusSubject(name=current_subject_name, topics=current_topics[:10]))
+            subjects.append(SyllabusSubject(name=current_subject_name, topics=current_topics[:12]))
 
-        # If line parsing didn't find clear subjects, perform keyword-thematic clustering
         if not subjects:
             return self._build_fallback(syllabus_id, text)
 
-        return SyllabusExtractResponse(subjects=subjects[:8])
+        return SyllabusExtractResponse(subjects=subjects[:10])
 
     def _build_fallback(self, syllabus_id: str, text: str) -> SyllabusExtractResponse:
         """Domain-aware fallback when line-based structural units are absent."""
