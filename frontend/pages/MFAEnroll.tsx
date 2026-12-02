@@ -1,51 +1,55 @@
+
 'use client';
 
+import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { getProfile } from '@/services/profileServices';
 import { getOnboardingState } from '@/services/onboardingServices';
 import { useTheme } from '@/components/providers/ThemeProvider';
 
-import { ApiError} from '@/lib/api';
-
 export default function MFAChoice() {
   const router = useRouter();
-  const {theme} =useTheme();
+  const { theme } = useTheme();
+  const [isSkipping, setIsSkipping] = useState(false);
 
   const handleSetupMFA = () => {
     router.push('/mfa-setup');
   };
 
   const handleSkipMFA = async () => {
-  try {
-    const onboarding = await getOnboardingState();
+    if (isSkipping) return;
 
-    switch (onboarding.status) {
-      case 'COMPLETED':
-        router.replace('/dashboard');
-        break;
+    setIsSkipping(true);
 
-      case 'KIE_ANALYZING':
-      case 'KIE_QUESTIONS_READY':
-      case 'KIE_RESOLVING':
-      case 'KIE_COMPLETED':
-        router.replace('/onboarding/assessment');
-        break;
+    try {
+      const onboarding = await getOnboardingState();
 
-      case 'NOT_STARTED':
-      case 'IN_PROGRESS':
-      default:
-        router.replace('/onboarding/education');
-        break;
+      switch (onboarding.status) {
+        case 'COMPLETED':
+          router.replace('/dashboard');
+          break;
+
+        case 'KIE_ANALYZING':
+        case 'KIE_QUESTIONS_READY':
+        case 'KIE_RESOLVING':
+        case 'KIE_COMPLETED':
+          router.replace('/onboarding/assessment');
+          break;
+
+        case 'NOT_STARTED':
+        case 'IN_PROGRESS':
+        default:
+          router.replace('/onboarding/education');
+          break;
+      }
+    } catch (error) {
+      console.error(
+        'Failed to determine onboarding status:',
+        error
+      );
+
+      router.replace('/onboarding/education');
     }
-  } catch (error) {
-    console.error(
-      'Failed to determine onboarding status:',
-      error
-    );
-
-    router.replace('/onboarding/education');
-  }
-};
+  };
 
   return (
     <section className="min-h-screen flex items-center justify-center bg-[var(--auth-bg)] p-4 sm:p-8 font-inter">
@@ -55,7 +59,7 @@ export default function MFAChoice() {
         <div className="text-center mb-8">
           <img
             className="h-16 w-auto mx-auto mb-8"
-            src={theme === "dark" ? "/logo1.png" : "/logo.png"}
+            src={theme === 'dark' ? '/logo1.png' : '/logo.png'}
             alt="UniOS.ai"
           />
 
@@ -99,8 +103,6 @@ export default function MFAChoice() {
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   strokeWidth={1.8}
-                 
-                 
                   d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 3c-2.96 0-5.67 1.072-7.76 2.848A11.953 11.953 0 003 12c0 5.523 4.477 10 10 10s10-4.477 10-10c0-2.206-.714-4.245-1.938-5.922"
                 />
               </svg>
@@ -128,7 +130,6 @@ export default function MFAChoice() {
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   strokeWidth={1.8}
-                  
                   d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H6a2 2 0 00-2 2v14a2 2 0 002 2z"
                 />
               </svg>
@@ -158,9 +159,11 @@ export default function MFAChoice() {
           <button
             type="button"
             onClick={handleSkipMFA}
-            className="w-full bg-transparent hover:bg-[var(--surface-muted)] text-[var(--text-secondary)] font-medium py-3 px-4 rounded-xl border border-[var(--border)] transition-colors"
+            disabled={isSkipping}
+            aria-busy={isSkipping}
+            className="w-full bg-transparent hover:bg-[var(--surface-muted)] hover:border-[var(--primary)] hover:text-[var(--text-primary)] text-[var(--text-secondary)] font-medium py-3 px-4 rounded-xl border border-[var(--border)] transition-all duration-200 disabled:cursor-wait disabled:opacity-70"
           >
-            Skip for now
+            {isSkipping ? 'Continuing...' : 'Skip for now'}
           </button>
         </div>
 
