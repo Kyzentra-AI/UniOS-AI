@@ -155,9 +155,56 @@ function RoadmapPageContent() {
             </p>
 
             {isFetching && (
-              <p className="mt-3 text-xs text-[var(--text-muted)]">
-                Checking for your roadmap...
-              </p>
+              <div className="mt-6 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+                <div className="flex items-center gap-4">
+                  <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-muted)]">
+                    <div className="absolute inset-0 animate-spin rounded-xl border-2 border-transparent border-t-[var(--primary)]" />
+                    <svg
+                      className="h-6 w-6 text-[var(--primary)]"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.7"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M3 17.5 8.5 12l4 3.5L21 6" />
+                      <path d="M15 6h6v6" />
+                    </svg>
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                      Checking your roadmap
+                    </h3>
+                    <p className="mt-1 text-sm leading-6 text-[var(--text-secondary)]">
+                      Fetching the latest learning missions and updating your
+                      learning journey.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-5 h-1.5 overflow-hidden rounded-full bg-[var(--surface-muted)]">
+                  <div className="h-full w-1/3 animate-pulse rounded-full bg-[var(--primary)]" />
+                </div>
+
+                <div className="mt-4 flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
+                  <svg
+                    className="h-4 w-4 text-[var(--primary)]"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-2-5.8L4 11l6-2.2L12 3Z" />
+                  </svg>
+                  Getting your learning journey ready...
+                </div>
+              </div>
             )}
 
             {subject && (
